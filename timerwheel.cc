@@ -13,11 +13,12 @@ class TimerTask{
     uint32_t _timeout;//超时时间
     TaskFunc _cb;//任务回调函数
     ReleaseFuc _release_cb;
+    bool _cancel;
 public:
     TimerTask(uint64_t id,uint32_t timeout,const TaskFunc& cb)
-    :_id(id),_timeout(timeout),_cb(cb){}
+    :_id(id),_timeout(timeout),_cb(cb),_cancel(false){}
     ~TimerTask(){
-        _cb();
+        if(!_cancel)_cb();
         _release_cb();
     }
     void set_release_cb(const ReleaseFuc& cb){
@@ -25,6 +26,9 @@ public:
     }
     uint32_t get_timeout(){
         return _timeout;
+    }
+    void cancel(){
+        _cancel=true;
     }
 };
 class TimerWheel{
@@ -62,6 +66,15 @@ public:
         _tick=(_tick+1)%_capacity;
         _wheel[_tick].clear();
     }
+    void CancelTask(uint64_t id){
+        auto it =_id_ptr_map.find(id);
+        if(it==_id_ptr_map.end()){
+            return;
+        }
+         WeakPtr weak =it->second;
+        PtrTask pt =weak.lock();
+        pt->cancel();
+    }
 };
 class test{
 public:
@@ -82,6 +95,7 @@ int main()
         std::cout<<"延迟任务"<<std::endl;
         wheel.Run();
     }
+    wheel.CancelTask(111);
     while(1){
         sleep(1);
         std::cout<<"-----------"<<std::endl;
