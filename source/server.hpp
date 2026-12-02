@@ -1,6 +1,9 @@
 #include<sys/epoll.h>
 #include<sys/types.h> 
 #include<sys/socket.h>
+#include<sys/eventfd.h>
+#include<sys/timerfd.h>
+
 #include<netinet/in.h>
 #include<arpa/inet.h>
 #include<unistd.h>
@@ -14,6 +17,9 @@
 #include<cstring>
 #include<unordered_map>
 #include<functional>
+#include<thread>
+#include<mutex>
+#include<memory>
 #include<iostream>
 
 #define MAX_LISTEN 1024
@@ -288,11 +294,12 @@ public:
     }  
 };
 class Poller;
+class EventLoop;
 //IO事件的管理和监控
 class Channel{
 private:
     int _fd;
-    Poller* _poller;
+    EventLoop* _poller;
     uint32_t _event;
     uint32_t _revent;
     using EventCallBack =std::function<void(/**/)>;
@@ -303,7 +310,7 @@ private:
     EventCallBack _error_cb;
 
 public:
-    Channel(int fd,Poller* poller):_fd(fd),_poller(poller),_event(0),_revent(0){}
+    Channel(int fd,EventLoop* poller):_fd(fd),_poller(poller),_event(0),_revent(0){}
     //获得fd
     int Fd(){return _fd;};
     //获得想要监控的事件
@@ -360,12 +367,12 @@ public:
     //对事件就绪进行处理
     void Handle(){
         if((_revent&EPOLLIN)||(_revent&EPOLLRDHUP)||(_revent&EPOLLPRI)){
-            if(_event_cb) _event_cb();
             if(_read_cb) _read_cb();
+            if(_event_cb) _event_cb();
         }
         if(_revent&EPOLLOUT){
-            if(_event_cb) _event_cb();
             if(_write_cb) _write_cb();
+            if(_event_cb) _event_cb();
         }
         if(_revent&EPOLLHUP){
             if(_event_cb) _event_cb();
@@ -432,7 +439,7 @@ public:
         }
     }
     //对监控事件的删除
-    void Delete(Channel* channel){
+    void DeleteEvent(Channel* channel){
          auto it =_fd_map_channel.find(channel->Fd());
         if(it==_fd_map_channel.end()){
             return;
@@ -468,5 +475,236 @@ public:
     }
 };
 
-void Channel::CloseMonitor(){_poller->Delete(this);}
+using TaskFunc =std::function<void()>;
+using ReleaseFuc =std::function<void()>;
+class TimerTask{
+    uint64_t _id;//任务唯一标识
+    uint32_t _timeout;//超时时间
+    TaskFunc _cb;//任务回调函数
+    ReleaseFuc _release_cb;
+    bool _cancel;
+public:
+    TimerTask(uint64_t id,uint32_t timeout,const TaskFunc& cb)
+    :_id(id),_timeout(timeout),_cb(cb),_cancel(false){}
+    ~TimerTask(){
+        if(!_cancel)_cb();
+        _release_cb();
+    }
+    void set_release_cb(const ReleaseFuc& cb){
+        _release_cb=cb;
+    }
+    uint32_t get_timeout(){
+        return _timeout;
+    }
+    void cancel(){
+        _cancel=true;
+    }
+};
+class TimerWheel{
+    using PtrTask=std::shared_ptr<TimerTask>;
+    using WeakPtr =std::weak_ptr<TimerTask>;
+    int _tick;//滴答指针
+    int _capacity;
+    std::vector<std::vector<PtrTask>> _wheel;//时间轮
+    std::unordered_map<uint64_t,WeakPtr> _id_ptr_map;
+    int _timer_fd;
+    EventLoop* _loop;
+    std::unique_ptr<Channel> _timerfd_channel;
+
+    void remove_map(uint64_t id){
+        _id_ptr_map.erase(id);
+    }
+    static int CreateTimerfd(){
+         //创建定时器
+        int timerfd = timerfd_create(CLOCK_MONOTONIC,0);
+        if(timerfd<0){
+            ERR_LOG("Timerfd create fail");
+            abort();
+        }
+        itimerspec spec;
+        spec.it_value.tv_sec=1;
+        spec.it_value.tv_nsec=0;
+        spec.it_interval.tv_sec=1;
+        spec.it_interval.tv_nsec=0;
+        timerfd_settime(timerfd,0,&spec,nullptr);
+        return timerfd;
+    }
+    void Run(){
+        _tick=(_tick+1)%_capacity;
+        _wheel[_tick].clear();
+    }
+    void ReadFromTimerfd(){
+        uint64_t count=0;
+        int ret=read(_timer_fd,&count,sizeof(count));
+        if(ret<0){
+            ERR_LOG("Read from timerfd fail");
+            abort();
+        }
+        return;
+    }
+    void OnTime(){
+        ReadFromTimerfd();
+        Run();
+    }
+    void AddTimerTaskInLoop(uint64_t id,uint32_t timeout,const TaskFunc& cb){
+        PtrTask pt(new TimerTask(id,timeout,cb));
+        pt->set_release_cb(std::bind(&TimerWheel::remove_map,this,id));
+        _wheel[(_tick+timeout)%_capacity].push_back(pt);
+        std::cout<<"添加定时"<<((_tick+timeout)%_capacity)<<std::endl;
+        WeakPtr weak(pt);
+        _id_ptr_map[id] =weak;
+    }
+    void RefreshTimerTaskInLoop(uint64_t id){
+        auto it =_id_ptr_map.find(id);
+        if(it==_id_ptr_map.end()){
+            return;
+        }
+        WeakPtr weak =it->second;
+        PtrTask pt =weak.lock();
+        uint32_t timeout =pt->get_timeout();
+        _wheel[(_tick+timeout)%_capacity].push_back(pt);
+        std::cout<<"刷新定时"<<((_tick+timeout)%_capacity)<<std::endl;
+    }
+    void CancelTimerTaskInLoop(uint64_t id){
+        auto it =_id_ptr_map.find(id);
+        if(it==_id_ptr_map.end()){
+            return;
+        }
+         WeakPtr weak =it->second;
+        PtrTask pt =weak.lock();
+        pt->cancel();
+    }
+public:
+    TimerWheel(EventLoop* loop)
+    :_capacity(60)
+    ,_wheel(_capacity)
+    ,_tick(0)
+    ,_timer_fd(CreateTimerfd())
+    ,_loop(loop)
+    ,_timerfd_channel(new Channel(_timer_fd,_loop))
+    {
+        _timerfd_channel->SetReadableEventCallBack(std::bind(&TimerWheel::OnTime,this));
+        _timerfd_channel->LaunchMonitorReadableEvent();
+    }
+    void AddTimerTask(uint64_t id,uint32_t timeout,const TaskFunc& cb);
+    void RefreshTimerTask(uint64_t id);
+    void CancelTimerTask(uint64_t id);
+    bool HasInTimerWheel(uint64_t id){
+        auto it =_id_ptr_map.find(id);
+        if(it==_id_ptr_map.end()){
+            return false;
+        }
+        return true;
+    }
+   
+};
+
+class EventLoop{
+private:
+    std::thread::id _thread_id; //ID
+    Poller _poller;//子模块poller
+    int _event_fd;
+    std::unique_ptr<Channel> _event_channel;//管理_event_fd
+    using Func =std::function<void()>;
+    std::vector<Func> _tasks_queue;//任务队列
+    std::mutex _mutex;
+    TimerWheel _wheel;//定时任务多个添加到同一个列表，如：_wheel[11]有多个
+
+    static int CreateEventFd(){
+        //int eventfd(unsigned int initval, int flags);
+        int event_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+        if(event_fd<0){
+            ERR_LOG("Create eventfd fail");
+            abort();
+        }
+        return event_fd;
+    }
+    void EventFdReadCallBack(){
+        uint64_t counter =0;
+        int ret =read(_event_fd,&counter,sizeof(counter));
+        if(ret<0){
+            if(errno==EINTR||errno==EAGAIN){
+                return;
+            }
+            ERR_LOG("EventFd Read Fail");
+            abort();
+        }
+        return;
+    }
+    void RunAllTask(){
+        std::vector<Func> tasks;
+        {
+            std::unique_lock<std::mutex> lock(_mutex);
+            tasks.swap(_tasks_queue);
+        }
+        for(auto fuc:tasks){
+            fuc();
+        }
+    }
+    void WakeUpPoll(){
+        uint64_t num=1;
+        int ret=write(_event_fd,&num,sizeof(num));
+        if(ret<0){
+            if(errno==EINTR) return;
+            ERR_LOG("Event fd write fail");
+            abort();
+        }
+        return;        
+    }
+public:
+    EventLoop():_thread_id(std::this_thread::get_id())
+               ,_event_fd(CreateEventFd())
+               ,_event_channel(new Channel(_event_fd,this))
+               ,_wheel(this)
+    {
+        _event_channel->SetReadableEventCallBack(std::bind(&EventLoop::EventFdReadCallBack,this));
+        _event_channel->LaunchMonitorReadableEvent();
+    }
+    //运行eventloop
+    void Start(){
+        std::vector<Channel*> actives;
+        _poller.Poll(actives);
+        for(auto act:actives){
+            act->Handle();
+        }
+        RunAllTask();
+    }
+    bool IsInLoop(){
+        return _thread_id==std::this_thread::get_id();
+    }
+    //在loop里执行任务,判断是否在同一个线程，在执行，不在添加到任务队列
+    void RunInLoop(const Func& func){
+        if(IsInLoop()){
+            func();
+        }
+        else{
+            AddToTaskQueue(func);
+        }
+    }
+    void AddToTaskQueue(const Func& func){
+         {
+            std::unique_lock<std::mutex> lock(_mutex);
+            _tasks_queue.push_back(func);
+         }
+         WakeUpPoll();
+    }
+    //更新监控
+    void UpdateEvent(Channel* channel){_poller.UpdateEvent(channel);}
+    void DeleteEvent(Channel* channel){_poller.DeleteEvent(channel);}
+    
+    void AddTimerTask(uint64_t id,uint32_t timeout,const TaskFunc& cb){_wheel.AddTimerTask(id,timeout,cb);}
+    void RefreshTimerTask(uint64_t id){_wheel.RefreshTimerTask(id);}
+    void CancelTimerTask(uint64_t id){_wheel.CancelTimerTask(id);}
+    bool HasInTimerWheel(uint64_t id){return _wheel.HasInTimerWheel(id);}
+};  
+void Channel::CloseMonitor(){_poller->DeleteEvent(this);}
 void Channel::Update(){_poller->UpdateEvent(this);}
+void TimerWheel::AddTimerTask(uint64_t id,uint32_t timeout,const TaskFunc& cb){
+    _loop->RunInLoop(std::bind(&TimerWheel::AddTimerTaskInLoop,this,id,timeout,cb));
+}
+void TimerWheel::RefreshTimerTask(uint64_t id){
+    _loop->RunInLoop(std::bind(&TimerWheel::RefreshTimerTaskInLoop,this,id));
+}
+void TimerWheel::CancelTimerTask(uint64_t id){
+    _loop->RunInLoop(std::bind(&TimerWheel::CancelTimerTaskInLoop,this,id));
+}
