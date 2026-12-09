@@ -19,6 +19,7 @@
 #include<functional>
 #include<thread>
 #include<mutex>
+#include<condition_variable>
 #include<memory>
 #include<iostream>
 
@@ -35,12 +36,68 @@
     struct tm* ptm=localtime(&t);\
     char s[32]={0};\
     strftime(s,31,"[%H:%M:%S]",ptm);\
-    fprintf(stdout,"%s%s:%d " format "\n",s,__FILE__,__LINE__,##__VA_ARGS__);\
+    fprintf(stdout,"%p %s%s:%d " format "\n",(void*)pthread_self(),s,__FILE__,__LINE__,##__VA_ARGS__);\
 }while(0)
 #define INF_LOG(format,...) LOG(INF,format,##__VA_ARGS__)
 #define DEBUG_LOG(format,...) LOG(DEBUG,format,##__VA_ARGS__)
 #define ERR_LOG(format,...) LOG(ERR,format,##__VA_ARGS__)
 //############log############
+class Any{
+public:
+    Any():_content(nullptr){}
+    template<class T>
+    Any(const T&val):_content(new holder<T>(val)){}
+    
+    // any(const any& val):_content(val._content){}
+    Any(const Any& val):_content(val._content?val._content->clone():nullptr){}
+    void swap(Any&val){
+        std::swap(_content,val._content);
+    }
+    template<class T>
+    Any& operator=(const T&val){
+        _content=new holder<T>(val);
+        return *this;
+    }
+    Any& operator=(Any&val){
+        this->swap(val);
+        return *this;
+    }
+    const std::type_info& type(){
+        return _content?_content->type():typeid(void);
+    }
+    template<class T>
+    T* get(){
+        assert(type()==typeid(T));
+        return &((holder<T>*)_content)->_val;
+    }
+    ~Any(){
+        delete _content;
+    }
+private:
+    class placeholder{
+    public:
+        //placeholder();
+        virtual ~placeholder()=default;
+        virtual placeholder* clone()=0;
+        virtual  const std::type_info& type()=0;
+
+    }; 
+    template<class T>
+    class holder: public placeholder{
+    public:
+        holder(const T&val):_val(val){}
+        ~holder(){}
+        holder* clone(){
+            return new holder<T>(_val);
+        }
+         const std::type_info& type(){
+            return typeid(T);
+        }
+        T _val;
+    };
+   
+    placeholder* _content;
+};
 
 class Buffer{
 private:
@@ -146,6 +203,7 @@ public:
         std::copy(b,b+size,WritePos());
     }
     void WriteAndPush(const void* buffer,uint64_t size){
+        if(size==0) return;
         Write(buffer,size);
         MoveWriterIndex(size);
     }
@@ -230,16 +288,24 @@ public:
         }
         return ret;
     }
+    int ReleaseFd(){
+        int fd=_socket_fd;
+        _socket_fd=-1;
+        return fd;
+    }
     //发送数据
     ssize_t Send(const void* buf,size_t len,int flags=0){
+        if(len==0) return 0;
         ssize_t ret =send(_socket_fd,buf,len,flags);
         if(ret<0){
+            if(errno==EAGAIN||errno==EINTR) return 0;
             ERR_LOG("Send message fail");
             return -1;
         }
         return ret;
     }
     ssize_t NonBlockSend(const void* buf,size_t len){
+        if(len==0) return 0;
         return Send(buf,len,MSG_DONTWAIT);
     }
     //接收数据
@@ -550,7 +616,7 @@ class TimerWheel{
         PtrTask pt(new TimerTask(id,timeout,cb));
         pt->set_release_cb(std::bind(&TimerWheel::remove_map,this,id));
         _wheel[(_tick+timeout)%_capacity].push_back(pt);
-        std::cout<<"添加定时"<<((_tick+timeout)%_capacity)<<std::endl;
+        //std::cout<<"添加定时"<<((_tick+timeout)%_capacity)<<std::endl;
         WeakPtr weak(pt);
         _id_ptr_map[id] =weak;
     }
@@ -563,16 +629,16 @@ class TimerWheel{
         PtrTask pt =weak.lock();
         uint32_t timeout =pt->get_timeout();
         _wheel[(_tick+timeout)%_capacity].push_back(pt);
-        std::cout<<"刷新定时"<<((_tick+timeout)%_capacity)<<std::endl;
+        //std::cout<<"刷新定时"<<((_tick+timeout)%_capacity)<<std::endl;
     }
     void CancelTimerTaskInLoop(uint64_t id){
         auto it =_id_ptr_map.find(id);
         if(it==_id_ptr_map.end()){
             return;
         }
-         WeakPtr weak =it->second;
+        WeakPtr weak =it->second;
         PtrTask pt =weak.lock();
-        pt->cancel();
+        if(pt) pt->cancel();
     }
 public:
     TimerWheel(EventLoop* loop)
@@ -662,12 +728,16 @@ public:
     }
     //运行eventloop
     void Start(){
-        std::vector<Channel*> actives;
-        _poller.Poll(actives);
-        for(auto act:actives){
-            act->Handle();
+        while(1){
+            std::vector<Channel*> actives;
+            _poller.Poll(actives);
+            for(auto act:actives){
+                //std::cout<<act->Fd()<<" ";
+                act->Handle();
+            }
+            //std::cout<<std::endl;
+            RunAllTask();
         }
-        RunAllTask();
     }
     bool IsInLoop(){
         return _thread_id==std::this_thread::get_id();
@@ -706,5 +776,293 @@ void TimerWheel::RefreshTimerTask(uint64_t id){
     _loop->RunInLoop(std::bind(&TimerWheel::RefreshTimerTaskInLoop,this,id));
 }
 void TimerWheel::CancelTimerTask(uint64_t id){
-    _loop->RunInLoop(std::bind(&TimerWheel::CancelTimerTaskInLoop,this,id));
+    _loop->AddToTaskQueue(std::bind(&TimerWheel::CancelTimerTaskInLoop,this,id));
 }
+
+
+typedef enum{
+    DISCONNECT,
+    CONNECTING,
+    CONNECTED,
+    DISCONNECTING,//半关闭
+}ConnStatu;
+
+class Connection;
+using PtrConnection =std::shared_ptr<Connection>;
+
+//通信连接的管理
+class Connection:public std::enable_shared_from_this<Connection>{
+private:
+    uint64_t _id;//connection id唯一标识 |也作为任务id
+    ConnStatu _statu;//连接状态
+    bool _inactive_destroy;//非活跃销毁
+    
+    EventLoop* _loop;
+    int _fd;//socket fd
+    Socket _socket;//管理_fd
+    Channel _channel;
+    Any _content;
+
+    //用户设置的回调
+    using ConnectedCallBack =std::function<void(const PtrConnection&)>;
+    using MessageCallBack =std::function<void(const PtrConnection&,Buffer*)>;
+    using EventCallBack =std::function<void(const PtrConnection&)>;
+    using ClosedCallBack =std::function<void(const PtrConnection&)>;
+    ConnectedCallBack _connected_cb;
+    MessageCallBack _message_cb;
+    EventCallBack _event_cb;
+    ClosedCallBack _closed_cb;
+    //服务器设置的回调
+    ClosedCallBack _server_closed_cb;
+
+
+    Buffer _outbuffer;//输出缓存区
+    Buffer _inbuffer;// 输入缓冲区
+
+    //channel管理的fd的事件回调函数
+    void HandleRead(){
+        //读到放到接收缓存区(报文不一定完整)
+        char buf[65536]={0};
+        ssize_t ret=_socket.NonBlockRecv(buf,sizeof(buf)/sizeof(char)-1);
+        if(ret<0){
+            return ShutDownInLoop();
+        }
+        _inbuffer.WriteAndPush(buf,ret);
+        if(_inbuffer.ReadableSize()>0){
+            _message_cb(shared_from_this(),&_inbuffer);
+        }
+    }
+    void HandleWrite(){
+        ssize_t ret=_socket.NonBlockSend(_outbuffer.ReadPos(),_outbuffer.ReadableSize());
+        if(ret<0){
+            if(_inbuffer.ReadableSize()>0){
+                _message_cb(shared_from_this(),&_inbuffer);
+            }
+            return Release();
+        }
+        _outbuffer.MoveReaderIndex(ret);
+        if(_outbuffer.ReadableSize()==0){
+             _channel.CloseMonitorWritableEvent();
+            if(_statu==DISCONNECTING){
+                return Release();
+            }
+        }
+    }
+    void HandleEvent(){
+        if(_inactive_destroy==true) _loop->RefreshTimerTask(_id);
+        if(_event_cb) _event_cb(shared_from_this());
+    }
+    void HandleClose(){
+        if(_inbuffer.ReadableSize()>0) _message_cb(shared_from_this(),&_inbuffer);
+        return Release();
+    }
+    void HandleError(){
+        HandleClose();
+    }
+    //1.修改连接状态    2.启动读事件监控    3.调用回调
+    void EstablishInLoop(){
+        //std::cout<<_statu<<std::endl;
+        assert(_statu==CONNECTING);
+        _statu=CONNECTED;
+        _channel.LaunchMonitorReadableEvent();
+        if(_connected_cb) _connected_cb(shared_from_this());
+    }
+    void SentInLoop(Buffer buf){
+        if(_statu==DISCONNECT) return;
+        _outbuffer.WriteBufferAndPush(buf);
+        if(_channel.MonitorWritableEvent()==false){
+            _channel.LaunchMonitorWritableEvent();
+        }
+    }
+    //1.修改连接状态    2.处理缓存区    3.调用真正的释放函数
+    void ShutDownInLoop(){
+        assert(_statu==CONNECTED);
+        _statu=DISCONNECTING; 
+        if(_inbuffer.ReadableSize()>0) _message_cb(shared_from_this(),&_inbuffer);
+        if(_outbuffer.ReadableSize()>0){
+            if(_channel.MonitorWritableEvent()==false) _channel.LaunchMonitorWritableEvent();
+        }
+        if(_outbuffer.ReadableSize()==0)
+            Release();
+    }
+    //要立即切换
+    void SwitchProtocolsInLoop(const Any& content,const ConnectedCallBack& connected_cb,const MessageCallBack& message_cb,const EventCallBack& event_cb,const ClosedCallBack& closed_cb){
+        SetContent(content);
+        SetConnectedCallBack(connected_cb);
+        SetMessageCallBack(message_cb);
+        SetEventCallBack(event_cb);
+        SetClosedCallBack(closed_cb);
+    }
+    //真正的释放接口
+    void ReleaseInLoop(){
+        //1.修改连接状态
+        _statu=DISCONNECT;
+        //2.移除事件监控
+        _channel.CloseMonitor();
+        //3.关闭fd
+        _socket.Close();
+        //4.如果还有定时任务，则取消
+        if(_loop->HasInTimerWheel(_id)) _loop->CancelTimerTask(_id);
+        //5.调用回调
+        if(_closed_cb) _closed_cb(shared_from_this());
+        if(_server_closed_cb) _server_closed_cb(shared_from_this());
+    }
+public:
+    Connection(uint64_t id,EventLoop* loop,int fd):_id(id),
+    _statu(CONNECTING),
+    _inactive_destroy(false),
+    _loop(loop),
+    _fd(fd),
+    _socket(_fd),
+    _channel(_fd,_loop)
+    {
+        _channel.SetReadableEventCallBack(std::bind(&Connection::HandleRead,this));
+        _channel.SetWritableEventCallBack(std::bind(&Connection::HandleWrite,this));
+        _channel.SetEventCallBack(std::bind(&Connection::HandleEvent,this));
+        _channel.SetCloseEventCallBack(std::bind(&Connection::HandleClose,this));
+        _channel.SetErrorEventCallBack(std::bind(&Connection::HandleError,this));
+    }
+    ~Connection(){
+        DEBUG_LOG("server closed");
+    }
+    void Establish(){
+        _loop->RunInLoop(std::bind(&Connection::EstablishInLoop,this));
+    }
+
+    uint64_t Id(){return _id;}
+    bool Connected(){return _statu==CONNECTED;}
+    int Fd(){return _fd;}
+    Any* Content(){return &_content;}
+    void SetContent(const Any& content){ _content=content;}
+    void SetConnectedCallBack(const ConnectedCallBack& cb){_connected_cb=cb;}
+    void SetMessageCallBack(const MessageCallBack& cb){_message_cb=cb;}
+    void SetEventCallBack(const EventCallBack& cb){_event_cb=cb;}
+    void SetClosedCallBack(const ClosedCallBack& cb){_closed_cb=cb;}
+    void SetSrvClosedCallBack(const ClosedCallBack& cb){ _server_closed_cb=cb;}
+    //发送数据
+    void Send(const char* data,size_t len){
+        Buffer buf;
+        buf.WriteAndPush(data,len);
+        _loop->RunInLoop(std::bind(&Connection::SentInLoop,this,buf));
+    }    
+    //关闭连接
+    void ShutDown(){
+        _loop->RunInLoop(std::bind(&Connection::ShutDownInLoop,this));
+    }
+    void Release(){
+        _loop->AddToTaskQueue(std::bind(&Connection::ReleaseInLoop,this));
+    }
+    //启动非活跃销毁功能
+    void EnableInactiveDestroy(int sec){
+        _inactive_destroy=true;
+        if(_loop->HasInTimerWheel(_id)==true)
+            return _loop->RefreshTimerTask(_id); 
+        return _loop->AddTimerTask(_id,sec,std::bind(&Connection::Release,this));
+    }
+    //关闭非活跃销毁功能
+    void DisenableInactiveDestroy(){
+        _inactive_destroy =false;
+        if(_loop->HasInTimerWheel(_id)==true)
+            _loop->CancelTimerTask(_id);
+    }
+    //切换协议
+    void SwitchProtocols(const Any& content,const ConnectedCallBack& connected_cb,const MessageCallBack& message_cb,const EventCallBack& _event_cb,const ClosedCallBack& _closed_cb){
+        assert(_loop->IsInLoop()==true);
+        _loop->RunInLoop(std::bind(&Connection::SwitchProtocolsInLoop,this,content,connected_cb,message_cb,_event_cb,_closed_cb));
+    }
+};
+//连接器
+class Acceptor{
+private:
+    EventLoop* _loop;
+    Socket _socket;//管理连接套接字
+    Channel _channel;
+    using AcceptCallBack =std::function<void(int)>;
+    AcceptCallBack _accpet_cb;
+    void HandleRead(){
+        int newfd=_socket.Accept();
+        if(newfd<0){ 
+            ERR_LOG("accept fail");
+            return;
+        }
+        if(_accpet_cb) _accpet_cb(newfd);
+    }
+    static int CreateSrv(uint16_t port){
+        Socket socket;
+        bool ret=socket.CreateServer(port);
+        if(ret<0){
+            ERR_LOG("Create listen socket fail ");
+            abort();
+        }
+        return socket.ReleaseFd();
+    }
+public:
+    Acceptor(EventLoop* loop,uint16_t port):_loop(loop),_socket(CreateSrv(port)),_channel(_socket.Fd(),loop){
+        _channel.SetReadableEventCallBack(std::bind(&Acceptor::HandleRead,this));
+    }
+    // ~Acceptor(){}
+    void Listen(){
+        _channel.LaunchMonitorReadableEvent();
+    }
+    void SetAcceptCallBack(const AcceptCallBack& cb){_accpet_cb=cb;}
+};
+//对EventLoop的封装，让它绑定到一个线程
+class LoopThread{
+private:
+
+    EventLoop* _loop;
+    std::mutex _mtx;
+    std::condition_variable _cond;
+    std::thread _thread;
+
+    void ThreadEntry(){
+        EventLoop loop;
+        {
+            std::unique_lock<std::mutex> lock(_mtx);
+            _loop=&loop;
+        }
+        _cond.notify_all();
+        loop.Start();
+    }
+public:
+    LoopThread():_loop(nullptr),_thread(std::bind(&LoopThread::ThreadEntry,this)){}
+    // ~LoopThread(){};
+    EventLoop* GetLoop(){
+        EventLoop* temp=nullptr;
+        {
+            std::unique_lock<std::mutex> lock(_mtx);
+            _cond.wait(lock,[&](){return _loop!=nullptr;});   
+            temp =_loop;
+        }
+        return temp;
+    }
+};
+//分配EventLoop的池
+class LoopThreadPool{
+private:
+    int _thread_count;
+    int _allocate_idx;
+    EventLoop* _baseloop;
+    std::vector<LoopThread* > _threads;
+    std::vector<EventLoop* > _loops;
+public:
+    LoopThreadPool(EventLoop* loop):_baseloop(loop),_thread_count(0),_allocate_idx(0){}
+    void SetThreadCount(int count){
+        _thread_count=count;
+    }
+    //对池的创建
+    void Create(){
+        _threads.resize(_thread_count);
+        _loops.resize(_thread_count);
+        for(int i=0;i<_thread_count;i++){
+            _threads[i]=new LoopThread;
+            _loops[i]=_threads[i]->GetLoop();
+        }
+    }
+    //如果_thread_count>0,主从reactor，=0单reactor
+    EventLoop* Allocate(){
+        if(_thread_count==0) return _baseloop;
+        _allocate_idx=(_allocate_idx+1)%_thread_count;
+        return _loops[_allocate_idx];
+    }
+};
